@@ -1,0 +1,79 @@
+name: meme-reels-agent
+
+on:
+  schedule:
+    # Make a new reel 6 times a day, timed for India (IST = UTC+5:30):
+    # 8:07am, 11:07am, 2:07pm, 5:07pm, 8:07pm, 10:07pm IST
+    - cron: "37 2,5,8,11,14,16 * * *"
+    - cron: "*/30 * * * *"   # check Telegram for Post / Skip presses
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to run"
+        type: choice
+        options: [generate, approvals]
+        default: generate
+
+# Never run two copies at once (they share state/state.json).
+concurrency:
+  group: meme-reels-agent
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # lets the job commit state/state.json
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      IG_USER_ID: ${{ secrets.IG_USER_ID }}
+      IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GCP_PROJECT: ${{ secrets.GCP_PROJECT }}
+      GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+      YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+      X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
+      ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+      ELEVENLABS_VOICE_MALE: ${{ vars.ELEVENLABS_VOICE_MALE }}
+      ELEVENLABS_VOICE_FEMALE: ${{ vars.ELEVENLABS_VOICE_FEMALE }}
+      IG_HANDLE: ${{ vars.IG_HANDLE }}
+      ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install ffmpeg, Hindi text shaping, emoji font
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libraqm0 libfribidi0 fonts-noto-color-emoji
+
+      - name: Install Python packages
+        run: pip install -r requirements.txt
+
+      - name: Make a reel and send it to Telegram
+        if: github.event.schedule == '37 2,5,8,11,14,16 * * *' || inputs.action == 'generate'
+        continue-on-error: true   # a failed reel shouldn't block pending approvals
+        run: python -m agent generate
+
+      - name: Handle approvals (Post / Skip buttons, /new requests)
+        run: python -m agent approvals
+
+      - name: Save state
+        if: always()
+        run: |
+          git config user.name "meme-reels-agent"
+          git config user.email "actions@users.noreply.github.com"
+          git add state/state.json 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "Update agent state"
+            git pull --rebase --quiet || true
+            git push
+          fi

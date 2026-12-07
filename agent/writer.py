@@ -211,15 +211,9 @@ def _ask(style: str, stories: list[Story], recent: list[str], trending: list[str
         f"don't pick it. Submit with the {'submit_meme' if style == 'text' else 'submit_story'} tool."
     )
     tool = TEXT_TOOL if style == "text" else STORY_TOOL
-    client = anthropic.Anthropic(api_key=require("ANTHROPIC_API_KEY"))
-    resp = client.messages.create(
-        model=ANTHROPIC_MODEL, max_tokens=4000, system=system_prompt(style),
-        tools=[tool], tool_choice={"type": "tool", "name": tool["name"]},
-        messages=[{"role": "user", "content": prompt}],
-    )
-    block = next((b for b in resp.content if b.type == "tool_use"), None)
+    block = _call_tool(tool, system_prompt(style), prompt)
     if block is None:
-        print("  ! Claude returned nothing")
+        print("  ! Claude didn't return a meme")
         return None
     meme = dict(block.input)
     print("  script:", json.dumps(meme, ensure_ascii=False)[:1500])
@@ -235,6 +229,35 @@ def _ask(style: str, stories: list[Story], recent: list[str], trending: list[str
     meme["source"] = story.source
     meme["style"] = style
     return meme, story
+
+
+def _call_tool(tool: dict, system: str, prompt: str):
+    """Get Claude to answer through `tool`. Newer models don't allow *forcing* a tool
+    (tool_choice "tool"/"any"), so we ask for it with tool_choice "auto" and nudge once
+    if the reply came back as plain text."""
+    client = anthropic.Anthropic(api_key=require("ANTHROPIC_API_KEY"))
+    system += f"\n\nAlways reply by calling the {tool['name']} tool - never answer in plain text."
+    messages = [{"role": "user", "content": prompt}]
+    base = dict(model=ANTHROPIC_MODEL, max_tokens=16000, system=system, tools=[tool])
+
+    try:
+        resp = client.messages.create(**base, messages=messages,
+                                      tool_choice={"type": "tool", "name": tool["name"]})
+    except anthropic.BadRequestError as exc:
+        if "tool_choice" not in str(exc):
+            raise
+        resp = client.messages.create(**base, messages=messages, tool_choice={"type": "auto"})
+
+    for attempt in range(2):
+        block = next((b for b in resp.content if b.type == "tool_use" and b.name == tool["name"]), None)
+        if block is not None or attempt == 1:
+            return block
+        messages = messages + [
+            {"role": "assistant", "content": resp.content},
+            {"role": "user", "content": f"Please submit it now by calling the {tool['name']} tool."},
+        ]
+        resp = client.messages.create(**base, messages=messages, tool_choice={"type": "auto"})
+    return None
 
 
 def write_meme(stories, recent_memes, trending=()):
